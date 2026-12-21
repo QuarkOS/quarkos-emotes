@@ -60,4 +60,31 @@ class EmoteParserTest {
         var registry=new EmoteRegistry();var definitions=new java.util.ArrayList<>(r.emotes());definitions.add(later);registry.replace(definitions);
         assertEquals(2,registry.all().size());assertEquals(4,registry.get("test:a").length());assertEquals(2,registry.get("test:b").length());
     }
+    @Test void rejectsSubTickAndOutOfRangeAnimationLengths() {
+        for(String bad:new String[]{"1e-7","1e-12","1e-300","0","0.049","-1","3600.01"}) {
+            var r=parse("{\"animation_length\":"+bad+",\"loop\":true}");
+            assertFalse(r.valid(),"Expected rejection for length "+bad);
+            assertTrue(r.errors().getFirst().contains("[0.05, 3600]"),r.errors().toString());
+        }
+        for(String ok:new String[]{"0.05","3600"}) {
+            var r=parse("{\"animation_length\":"+ok+",\"loop\":true}");
+            assertTrue(r.valid(),"Expected acceptance for length "+ok+": "+r.errors());
+        }
+        String tinyLoopJson="""
+            {"format_version":"1.8.0","animations":{"animation.tiny":{"animation_length":1e-7,"loop":true,
+             "sound_effects":{"0":{"effect":"minecraft:block.note_block.harp"}},"bones":{"head":{"rotation":[0,0,0]}}}}}
+            """;
+        var repro=new EmoteParser().parse(new StringReader(tinyLoopJson),"untrusted","tiny_loop.animation.json",null);
+        assertFalse(repro.valid());
+        assertTrue(repro.emotes().isEmpty());
+    }
+    @Test void chainedHoldRejectsTinyFollowLoopClip() {
+        var main=parse("{\"animation_length\":1,\"loop\":\"hold_on_last_frame\"}").emotes().getFirst();
+        String tinyLoop="""
+            {"format_version":"1.8.0","animations":{"animation.sit.loop":{"animation_length":1e-7,"loop":true,
+             "sound_effects":{"0":{"effect":"minecraft:block.note_block.harp"}}}}}
+            """;
+        assertThrows(java.io.IOException.class,()->EmoteFiles.chained(main,"emotes/sit/sit.animation.json",
+                path->path.endsWith("_loop.animation.json")?new StringReader(tinyLoop):null));
+    }
 }

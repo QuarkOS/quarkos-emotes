@@ -18,6 +18,8 @@ BONES = {"head", "body", "right_arm", "left_arm", "right_leg", "left_leg", "prop
 CATEGORIES = {"greeting", "reaction", "dance", "pose", "fun"}
 RESOURCE_ID = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
 TIME = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
+MIN_ANIMATION_LENGTH = 0.05
+MAX_ANIMATION_LENGTH = 3600
 
 
 class Invalid(ValueError):
@@ -274,8 +276,8 @@ def validate_data(data, filename, sidecar=None, prop_bones=(), namespace="quarko
     inferred_id = q.get("id", f"{namespace}:{stem(path)}")
     resource(inferred_id, "emote id")
     length = animation["animation_length"]
-    require(number(length) and 0 < length <= 3600,
-            "animation_length must be a finite number in (0, 3600]")
+    require(number(length) and MIN_ANIMATION_LENGTH <= length <= MAX_ANIMATION_LENGTH,
+            f"animation_length must be a finite number in [{MIN_ANIMATION_LENGTH:g}, {MAX_ANIMATION_LENGTH:g}]")
     loop = animation["loop"]
     require(type(loop) is bool or loop == "hold_on_last_frame", "loop must be true, false, or hold_on_last_frame")
     bones = animation["bones"]

@@ -121,6 +121,26 @@ class ValidatorTests(unittest.TestCase):
                 with self.assertRaises(validator.Invalid):
                     validator.validate(self.folder / "tableflip.animation.json")
 
+    def test_animation_length_minimum_and_maximum_bounds(self):
+        for bad in (1e-7, 1e-12, 1e-300, 0, 0.049, -1, 3600.01):
+            with self.subTest(bad=bad):
+                data = export()
+                anim = data["animations"]["animation.player.wave"]
+                anim["animation_length"] = bad
+                anim["bones"]["right_arm"]["rotation"] = [0, 0, 0]
+                anim["sound_effects"] = {"0": {"effect": "minecraft:block.note_block.harp"}}
+                with self.assertRaisesRegex(validator.Invalid, r"\[0\.05, 3600\]"):
+                    validator.validate_data(data, "wave.animation.json")
+        for ok in (0.05, 3600):
+            with self.subTest(ok=ok):
+                data = export()
+                anim = data["animations"]["animation.player.wave"]
+                anim["animation_length"] = ok
+                anim["bones"]["right_arm"]["rotation"] = [0, 0, 0]
+                anim["sound_effects"] = {"0": {"effect": "minecraft:block.note_block.harp"}}
+                row = validator.validate_data(data, "wave.animation.json")
+                self.assertEqual(row[1], ok)
+
 
 if __name__ == "__main__":
     unittest.main()

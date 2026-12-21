@@ -66,4 +66,48 @@ class EmotePlayerTest {
             assertEquals(local.weight(.5),remote.weight(.5));local.tick();remote.tick();
         }
     }
+    @Test void tinyDirectEmoteSoundsStayBoundedAndTerminateImmediately() {
+        var harp=java.util.List.of(new Emote.Sound(0,"minecraft:block.note_block.harp",1,1));
+        for(double length:new double[]{1e-7,1e-12,1e-300,0,-1,Double.NaN,Double.POSITIVE_INFINITY}) {
+            var tinyEmote=new Emote("untrusted:tiny","Tiny","","fun",length,Emote.Loop.LOOP,true,"linear",
+                    java.util.Map.of(),harp,null);
+            var player=new EmotePlayer(tinyEmote);
+            player.tick();
+            var due=player.sounds();
+            assertTrue(due.size()<=EmotePlayer.MAX_SOUNDS_PER_TICK,"length="+length+" produced "+due.size());
+            assertTrue(due.isEmpty(),"sub-minimum length "+length+" should emit no sounds");
+        }
+    }
+    @Test void soundCollectionCapsBurstAndHandlesHugeSeekWithoutOverflow() {
+        var harp=java.util.List.of(new Emote.Sound(0,"minecraft:block.note_block.harp",1,1));
+        var fastLoop=new Emote("test:fast","Fast","","fun",EmoteParser.MIN_LENGTH,Emote.Loop.LOOP,true,"linear",
+                java.util.Map.of(),harp,null);
+        var player=new EmotePlayer(fastLoop);
+        ticks(player,1000);
+        var due=player.sounds();
+        assertEquals(EmotePlayer.MAX_SOUNDS_PER_TICK,due.size());
+        // Layered sounds at t=0 also respect the per-tick cap.
+        var many=java.util.Collections.nCopies(EmotePlayer.MAX_SOUNDS_PER_TICK*3,new Emote.Sound(0,"minecraft:block.note_block.harp",1,1));
+        var layered=new Emote("test:layered","Layered","","fun",1,Emote.Loop.ONCE,true,"linear",java.util.Map.of(),many,null);
+        var layeredPlayer=new EmotePlayer(layered);
+        layeredPlayer.tick();
+        assertEquals(EmotePlayer.MAX_SOUNDS_PER_TICK,layeredPlayer.sounds().size());
+        // Huge seek near Long.MAX_VALUE cycle boundary must not overflow or hang.
+        var hugePlayer=new EmotePlayer(fastLoop);
+        hugePlayer.seek(1e20);
+        hugePlayer.tick();
+        assertTrue(hugePlayer.sounds().size()<=EmotePlayer.MAX_SOUNDS_PER_TICK);
+    }
+    @Test void holdWithTinyDirectFollowLoopStaysBounded() {
+        var harp=java.util.List.of(new Emote.Sound(0,"minecraft:block.note_block.harp",1,1));
+        var tinyFollow=new Emote("untrusted:tiny_loop","TinyLoop","","fun",1e-7,Emote.Loop.LOOP,true,"linear",
+                java.util.Map.of(),harp,null);
+        var hold=new Emote("untrusted:hold","Hold","","fun",0.1,Emote.Loop.HOLD,true,"linear",
+                java.util.Map.of(),java.util.List.of(),null).withChain(null,tinyFollow);
+        var player=new EmotePlayer(hold);
+        ticks(player,5);
+        var due=player.sounds();
+        assertTrue(due.size()<=EmotePlayer.MAX_SOUNDS_PER_TICK);
+        assertTrue(due.isEmpty());
+    }
 }

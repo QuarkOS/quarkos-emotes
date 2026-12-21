@@ -5,6 +5,7 @@ import java.util.*;
 public final class EmotePlayer {
     public static final double BLEND_SECONDS=.15;
     public static final double BLEND_OUT_SECONDS=.2;
+    public static final int MAX_SOUNDS_PER_TICK=32;
     public enum State { PLAYING, HOLDING, BLENDING_OUT, DONE }
     private final Emote emote;
     private double elapsed, stopTime=Double.NaN, frozen=Double.NaN, previous=-1e-9;
@@ -73,16 +74,32 @@ public final class EmotePlayer {
         previous=now; return due;
     }
     private void collectSounds(Emote clip,double start,boolean repeat,double now,List<Emote.Sound> due) {
+        if(due.size()>=MAX_SOUNDS_PER_TICK)return;
+        if(!Double.isFinite(clip.length())||clip.length()<EmoteParser.MIN_LENGTH)return;
+        if(!Double.isFinite(start)||!Double.isFinite(now))return;
         // Tick sums may land a few ULPs below an authored timestamp. Use the
         // same tolerance for both bounds so a boundary cue fires once on time.
         double limit=now+1e-9,after=previous<0?previous:previous+1e-9;
         if(limit<start)return;
         for(var sound:clip.sounds()) {
-            long first=repeat?Math.max(0,(long)Math.floor((after-start-sound.time())/clip.length())+1):0;
-            long last=repeat?(long)Math.floor((limit-start-sound.time())/clip.length()):0;
-            for(long c=first;c<=last;c++) {
+            if(due.size()>=MAX_SOUNDS_PER_TICK)return;
+            if(!Double.isFinite(sound.time()))continue;
+            long first=0,last=0;
+            if(repeat) {
+                double firstD=Math.floor((after-start-sound.time())/clip.length())+1;
+                double lastD=Math.floor((limit-start-sound.time())/clip.length());
+                if(!Double.isFinite(firstD)||!Double.isFinite(lastD))continue;
+                if(firstD>=Long.MAX_VALUE||lastD<0)continue;
+                first=firstD<=0?0L:(long)firstD;
+                last=lastD>=Long.MAX_VALUE?Long.MAX_VALUE:(long)lastD;
+                if(first>last)continue;
+            }
+            int iterations=0;
+            for(long c=first;c<=last && due.size()<MAX_SOUNDS_PER_TICK && iterations<MAX_SOUNDS_PER_TICK+2;c++) {
+                iterations++;
                 double at=start+c*clip.length()+sound.time();
                 if(at>after && at<=limit)due.add(sound);
+                if(c==Long.MAX_VALUE)break;
             }
         }
     }
