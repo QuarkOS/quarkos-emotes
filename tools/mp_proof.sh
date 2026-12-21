@@ -22,7 +22,7 @@ out=$(cd "$destination" && pwd)
 for cmd in xvfb-run timeout setsid rg python3 java; do command -v "$cmd" >/dev/null; done
 prefix=":$version"; [[ $loader == fabric ]] || prefix=":forge:$version"
 common=(--no-daemon --console=plain -Dorg.gradle.jvmargs=-Xmx1024m -PgameMemory=1024M)
-pids=(); server_pid=; viewer_pid=; actor_pid=
+pids=(); server_pid=; viewer_pid=; actor_pid=; temp_cache_dir=
 stop_server() {
     if [[ -n $server_pid ]]; then
         printf 'stop\n' >&3 || true
@@ -46,6 +46,7 @@ cleanup() {
         if [[ -d $out/run-$instance/logs ]]; then mkdir -p "$out/logs-$instance"; cp -a "$out/run-$instance/logs/." "$out/logs-$instance/"; fi
     done
     rm -f "$out/server.stdin"
+    [[ -z $temp_cache_dir ]] || rm -rf "$temp_cache_dir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -83,19 +84,157 @@ start_modded_server() {
     await_log "$out/server.log" 'Done \(' "$server_pid" 360
 }
 start_vanilla_server() {
-    local cache="/tmp/mc-server-$version.jar" dir="$out/vanilla-server"
-    if [[ ! -s $cache ]]; then
-        python3 - "$version" "$cache" <<'PY'
-import json, sys, urllib.request
-version, dest = sys.argv[1], sys.argv[2]
-manifest = json.load(urllib.request.urlopen("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", timeout=90))
-meta_url = next(v["url"] for v in manifest["versions"] if v["id"] == version)
-meta = json.load(urllib.request.urlopen(meta_url, timeout=90))
-url = meta["downloads"]["server"]["url"]
-print("downloading", url, flush=True)
-urllib.request.urlretrieve(url, dest)
-PY
+    local cache_dir=""
+    if [[ -n ${XDG_CACHE_HOME:-} && ${XDG_CACHE_HOME} == /* ]]; then
+        cache_dir="${XDG_CACHE_HOME%/}/quarkos-emotes/mc-server"
+    elif [[ -n ${HOME:-} && ${HOME} == /* ]]; then
+        cache_dir="${HOME%/}/.cache/quarkos-emotes/mc-server"
+    else
+        cache_dir=$(mktemp -d)
+        chmod 0700 "$cache_dir"
+        temp_cache_dir="$cache_dir"
     fi
+    local cache="$cache_dir/mc-server-$version.jar" dir="$out/vanilla-server"
+    python3 - "$version" "$cache_dir" "$cache" <<'PY'
+import hashlib, json, os, re, stat, sys, tempfile, urllib.request
+
+version, cache_dir, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+sidecar = dest + ".sha1"
+uid = os.geteuid()
+SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+
+def fail(msg):
+    print(f"vanilla server cache error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def ensure_private_dir(path):
+    parent = os.path.dirname(path)
+    if parent and os.path.islink(parent):
+        fail(f"refusing symlinked cache parent: {parent}")
+    if os.path.islink(path):
+        fail(f"refusing symlinked cache directory: {path}")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        fail(f"cache path is not a directory: {path}")
+    if st.st_uid != uid:
+        fail(f"cache directory not owned by current user: {path}")
+    os.chmod(path, 0o700)
+    st = os.lstat(path)
+    if (st.st_mode & 0o777) != 0o700:
+        fail(f"failed to enforce 0700 permissions on cache directory: {path}")
+
+def check_owned_regular_file(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        fail(f"refusing non-regular file or symlink: {path}")
+    if st.st_uid != uid:
+        fail(f"file not owned by current user: {path}")
+
+def sha1_file(path):
+    check_owned_regular_file(path)
+    h = hashlib.sha1()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        f = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def read_sidecar(path):
+    check_owned_regular_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        f = os.fdopen(fd, "r", encoding="ascii")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
+        digest = f.read().strip().lower()
+    if not SHA1_RE.match(digest):
+        fail(f"malformed SHA-1 sidecar: {path}")
+    return digest
+
+def write_sidecar_atomic(path, digest):
+    if os.path.lexists(path):
+        check_owned_regular_file(path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="ascii", dir=cache_dir,
+            prefix=f".mc-server-{version}-", suffix=".sha1.tmp", delete=False
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(digest + "\n")
+            tmp.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+def fetch_server_meta():
+    with urllib.request.urlopen(MANIFEST_URL, timeout=90) as resp:
+        manifest = json.load(resp)
+    meta_url = next((v["url"] for v in manifest["versions"] if v["id"] == version), None)
+    if not meta_url:
+        fail(f"version {version} not found in Mojang manifest")
+    with urllib.request.urlopen(meta_url, timeout=90) as resp:
+        meta = json.load(resp)
+    server = meta["downloads"]["server"]
+    url = server["url"]
+    expected = str(server["sha1"]).strip().lower()
+    if not url.startswith("https://"):
+        fail(f"refusing non-HTTPS server download URL: {url}")
+    if not SHA1_RE.match(expected):
+        fail(f"invalid Mojang SHA-1 digest for {version}: {expected}")
+    return url, expected
+
+ensure_private_dir(cache_dir)
+
+if os.path.lexists(dest):
+    actual = sha1_file(dest)
+    if os.path.lexists(sidecar):
+        expected = read_sidecar(sidecar)
+        if actual != expected:
+            fail(f"cached JAR SHA-1 mismatch for {dest}: expected {expected}, got {actual}")
+    else:
+        _, expected = fetch_server_meta()
+        if actual != expected:
+            fail(f"cached JAR SHA-1 mismatch for {dest}: expected {expected}, got {actual}")
+        write_sidecar_atomic(sidecar, expected)
+else:
+    url, expected = fetch_server_meta()
+    print("downloading", url, flush=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=cache_dir,
+            prefix=f".mc-server-{version}-", suffix=".jar.tmp", delete=False
+        ) as tmp:
+            tmp_path = tmp.name
+            h = hashlib.sha1()
+            with urllib.request.urlopen(url, timeout=90) as resp:
+                for chunk in iter(lambda: resp.read(65536), b""):
+                    tmp.write(chunk)
+                    h.update(chunk)
+            tmp.flush()
+        actual = h.hexdigest()
+        if actual != expected:
+            fail(f"downloaded JAR SHA-1 mismatch: expected {expected}, got {actual}")
+        write_sidecar_atomic(sidecar, expected)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+PY
+    [[ ! -L $cache && -f $cache && -O $cache ]] || { echo "refusing unverified or non-owned server jar: $cache" >&2; return 1; }
     mkdir -p "$dir"
     printf 'eula=true\n' > "$dir/eula.txt"
     cat > "$dir/server.properties" <<EOF
