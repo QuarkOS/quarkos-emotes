@@ -6,6 +6,8 @@ import java.util.*;
 
 /** Bedrock 1.8 animation importer, with no game dependencies or executable Molang. */
 public final class EmoteParser {
+    public static final double MIN_LENGTH=0.05;
+    public static final double MAX_LENGTH=3600;
     public record Result(List<Emote> emotes, List<String> warnings, List<String> errors) {
         public boolean valid() { return errors.isEmpty(); }
     }
@@ -41,7 +43,8 @@ public final class EmoteParser {
         double length=number(a.get("animation_length"));
         if (!a.has("animation_length")) length=Math.max(1,bones.values().stream().flatMap(b->java.util.stream.Stream.of(b.rotation(),b.position(),b.scale()))
                 .flatMap(t->t.keys().stream()).mapToDouble(Track.Key::time).max().orElse(1));
-        if (length<=0 || length>3600) throw new IllegalArgumentException("animation_length must be in (0, 3600]");
+        if (!Double.isFinite(length) || length<MIN_LENGTH || length>MAX_LENGTH)
+            throw new IllegalArgumentException("animation_length must be in [0.05, 3600]");
         String loop=text(a,"loop","false");
         Emote.Loop looping=switch(loop) { case "true" -> Emote.Loop.LOOP; case "hold_on_last_frame" -> Emote.Loop.HOLD; default -> Emote.Loop.ONCE; };
         List<Emote.Sound> sounds=new ArrayList<>();
