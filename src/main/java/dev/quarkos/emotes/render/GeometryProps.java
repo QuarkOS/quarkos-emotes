@@ -55,7 +55,7 @@ public final class GeometryProps {
                 // LivingEntityRenderer has already applied body yaw and the model-space Y flip.
                 // Its model origin is 24 pixels above the feet.
                 pose.translate(0,1.5,0);
-                transformBone(geo,bone,player,partial,weight,model,pose,new HashSet<>());
+                transformBone(geo,bone,player,partial,weight,model,pose);
                 for(var cube:bone.cubes()) {
                     pose.pushPose();
                     try {
@@ -67,10 +67,27 @@ public final class GeometryProps {
             } finally {pose.popPose();}
         }
     }
-    private static void transformBone(PropGeometry geo,PropGeometry.Bone bone,EmotePlayer player,float partial,double weight,net.minecraft.client.model.HumanoidModel<?> model,PoseStack pose,Set<String> visited) {
-        if(!visited.add(bone.name()))throw new IllegalArgumentException("Geometry parent cycle");
-        if(bone.parent()!=null) {
-            var part=switch(bone.parent()) {
+    private static void transformBone(PropGeometry geo,PropGeometry.Bone bone,EmotePlayer player,float partial,double weight,net.minecraft.client.model.HumanoidModel<?> model,PoseStack pose) {
+        List<PropGeometry.Bone> chain=new ArrayList<>();
+        Set<String> visited=new HashSet<>();
+        String playerParent=null;
+        PropGeometry.Bone cursor=bone;
+        while(cursor!=null) {
+            if(!visited.add(cursor.name()))throw new IllegalArgumentException("Geometry parent cycle");
+            if(chain.size()>PropGeometry.MAX_PARENT_DEPTH)throw new IllegalArgumentException("Geometry parent depth exceeds "+PropGeometry.MAX_PARENT_DEPTH);
+            chain.add(cursor);
+            String parent=cursor.parent();
+            if(parent==null)break;
+            if(PropTransform.PLAYER_BONES.contains(parent)) {
+                if(chain.size()>PropGeometry.MAX_PARENT_DEPTH)throw new IllegalArgumentException("Geometry parent depth exceeds "+PropGeometry.MAX_PARENT_DEPTH);
+                playerParent=parent;
+                break;
+            }
+            cursor=geo.boneByName(parent);
+            if(cursor==null)throw new NoSuchElementException("Missing geometry parent "+parent);
+        }
+        if(playerParent!=null) {
+            var part=switch(playerParent) {
                 case "head" -> model.head;case "body" -> model.body;
                 case "right_arm" -> model.rightArm;case "left_arm" -> model.leftArm;
                 case "right_leg" -> model.rightLeg;case "left_leg" -> model.leftLeg;default -> null;
@@ -84,19 +101,21 @@ public final class GeometryProps {
                 //?} else {
                 /*Vec3 rest=new Vec3(initial.x,initial.y,initial.z);
                 *///?}
-                if(bone.parent().endsWith("_arm")&&player.emote().armPivot()==Emote.ArmPivot.STEVE)
+                if(playerParent.endsWith("_arm")&&player.emote().armPivot()==Emote.ArmPivot.STEVE)
                     rest=new Vec3(rest.x(),2,rest.z());
                 apply(pose,PropTransform.parent(rest,new Emote.Pose(new Vec3(part.xRot,part.yRot,part.zRot),
                         new Vec3(part.x,part.y,part.z),new Vec3(part.xScale,part.yScale,part.zScale))));
-            } else {
-                var parent=geo.bones().stream().filter(b->b.name().equals(bone.parent())).findFirst().orElseThrow();
-                transformBone(geo,parent,player,partial,weight,model,pose,visited);
             }
         }
-        var sample=bone.sample(player,partial);
-        Vec3 r=sample.rotation(),p=sample.position(),s=sample.scale(),rest=bone.rotation();
-        pivot(pose,bone.pivot(),new Vec3(rest.x()+r.x()*weight,rest.y()+r.y()*weight,rest.z()+r.z()*weight),
-                new Vec3(p.x()*weight,p.y()*weight,p.z()*weight),new Vec3(1+(s.x()-1)*weight,1+(s.y()-1)*weight,1+(s.z()-1)*weight));
+        Map<String,Emote.Pose> sampled=player.pose(partial);
+        Emote.Pose identity=new Emote.Pose(Vec3.ZERO,Vec3.ZERO,Vec3.ONE);
+        for(int i=chain.size()-1;i>=0;i--) {
+            PropGeometry.Bone current=chain.get(i);
+            Emote.Pose sample=sampled.getOrDefault(current.name(),identity);
+            Vec3 r=sample.rotation(),p=sample.position(),s=sample.scale(),rest=current.rotation();
+            pivot(pose,current.pivot(),new Vec3(rest.x()+r.x()*weight,rest.y()+r.y()*weight,rest.z()+r.z()*weight),
+                    new Vec3(p.x()*weight,p.y()*weight,p.z()*weight),new Vec3(1+(s.x()-1)*weight,1+(s.y()-1)*weight,1+(s.z()-1)*weight));
+        }
     }
     private static void pivot(PoseStack pose,Vec3 pivot,Vec3 rotation,Vec3 position,Vec3 scale) {
         apply(pose,PropTransform.geometry(pivot,rotation,position,scale));
