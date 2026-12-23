@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+- Bound client emote maps and stop per-tick pending replay (#5)
+- Enforce minimum animation length and bound sound collection loops (#4)
+- Enforce linear bone validation and depth limits in PropGeometry (#3)
+- Use user-private 0700 cache with SHA-1 verification in tools/mp_proof.sh (#2)
+- Use private temporary directory in tools/check_compile.py (#1)
+
 ## 1.0.2
 
 - New icon.
