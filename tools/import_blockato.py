@@ -79,12 +79,58 @@ def presentation(document, animation_name):
     return document["animations"][animation_name].get("quarkos", document.get("quarkos"))
 
 
-def assets(folder):
+def ensure_confined(path, root):
+    """Reject symlinks and paths resolving outside the canonical intake root."""
+    root_resolved = root.resolve()
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        try:
+            relative = path.relative_to(root_resolved)
+        except ValueError as error:
+            raise ValueError(f"path escapes intake root: {path}") from error
+    current = root_resolved
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink not allowed in intake: {path}")
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"path escapes intake root: {path}")
+    return resolved
+
+
+def intake_companions(path, root=None):
+    if path.name != path.parent.name + ".animation.json":
+        return []
+    found = []
+    for suffix in ("_enter", "_loop"):
+        candidate = path.with_name(path.parent.name + suffix + ".animation.json")
+        if candidate.is_file() or candidate.is_symlink():
+            if root is not None:
+                ensure_confined(candidate, root)
+            if candidate.is_file():
+                found.append(candidate)
+    return found
+
+
+def assets(folder, root=None):
     """Only runtime files are imported: never projects, previews or clip reports."""
+    if root is not None:
+        ensure_confined(folder, root)
     for path in sorted(folder.iterdir()):
-        if path.is_file() and ((path.name.endswith(".geo.json") and path.with_name(path.name.removesuffix(".geo.json") + ".png").is_file()) or
-                (path.suffix == ".png" and path.with_suffix(".geo.json").is_file())):
-            yield path
+        if path.name.endswith(".geo.json"):
+            sibling = path.with_name(path.name.removesuffix(".geo.json") + ".png")
+        elif path.suffix == ".png":
+            sibling = path.with_suffix(".geo.json")
+        else:
+            continue
+        if (path.is_file() or path.is_symlink()) and (sibling.is_file() or sibling.is_symlink()):
+            if root is not None:
+                ensure_confined(path, root)
+                ensure_confined(sibling, root)
+            if path.is_file() and sibling.is_file():
+                yield path
 
 
 @dataclass
@@ -143,18 +189,24 @@ def load_catalog(output):
 
 def plan_import(source, output, allow_new=True, backup_root=BACKUPS, include=None):
     catalog = load_catalog(output)
+    source_root = source.resolve()
+    output_root = output.resolve()
+    backup_resolved = backup_root.resolve()
     entries = []
     ignored = 0
     for path in sorted(source.rglob("*.json")):
-        if any(part in {"_archive", "rig", "tools"} for part in path.relative_to(source).parts[:-1]):
+        relative = path.relative_to(source)
+        if any(part in {"_archive", "rig", "tools"} for part in relative.parts[:-1]):
             continue
         # Do not re-ingest output/backups if they happen to be inside the intake.
-        if output.resolve() in path.resolve().parents or backup_root.resolve() in path.resolve().parents:
+        logical = source_root / relative
+        if output_root in logical.parents or backup_resolved in logical.parents:
             continue
         if not validator.discover_animation(path, source):
             ignored += 1
             continue
         try:
+            ensure_confined(path, source)
             document = validator.read_json(path)
             if not isinstance(document, dict) or "animations" not in document:
                 ignored += 1
@@ -185,7 +237,11 @@ def plan_import(source, output, allow_new=True, backup_root=BACKUPS, include=Non
             try:
                 normalized, warnings = normalize(document, animation_name, emote_id)
                 side = path.with_name(validator.stem(path) + ".quarkos.json")
-                delivered = validator.read_json(side) if side.exists() else None
+                if side.exists() or side.is_symlink():
+                    ensure_confined(side, source)
+                    delivered = validator.read_json(side)
+                else:
+                    delivered = None
                 existing = catalog.get(emote_id)
                 metadata = delivered if delivered is not None else existing[1] if existing and existing[1] is not None else {
                     "id": f"quarkos_emotes:{emote_id}",
@@ -193,9 +249,12 @@ def plan_import(source, output, allow_new=True, backup_root=BACKUPS, include=Non
                     "icon": "minecraft:paper", "category": "fun", "cancel_on_move": True,
                 }
                 prop_bones = set()
-                for geo in (p for p in assets(path.parent) if p.name.endswith(".geo.json")):
+                for geo in (p for p in assets(path.parent, source) if p.name.endswith(".geo.json")):
+                    ensure_confined(geo, source)
+                    ensure_confined(geo.with_name(geo.name.removesuffix(".geo.json") + ".png"), source)
                     prop_bones.update(validator.validate_geometry(geo))
-                for chain in validator.companions(path):
+                for chain in intake_companions(path, source):
+                    ensure_confined(chain, source)
                     clip = validator.read_json(chain)
                     validator.validate_data(clip, chain.name, prop_bones=prop_bones)
                     mode = next(iter(clip["animations"].values())).get("loop", False)
@@ -217,13 +276,13 @@ def plan_import(source, output, allow_new=True, backup_root=BACKUPS, include=Non
                 entry.status = "replaced" if emote_id in catalog else "new"
                 entry.reason = f"animation {animation_name!r}"
                 if existing and existing[0] == output / emote_id / (emote_id + ".animation.json"):
-                    staged = runtime_payloads(entry, output)
+                    staged = runtime_payloads(entry, output, source)
                     current = {p.name for p in [*assets(existing[0].parent), *validator.companions(existing[0])]}
-                    incoming = {p.name for p in [*assets(path.parent), *validator.companions(path)]}
+                    incoming = {p.name for p in [*assets(path.parent, source), *intake_companions(path, source)]}
                     if current == incoming and all(dest.is_file() and dest.read_bytes() == content
                                                    for dest, content in staged.items()):
                         entry.status = "unchanged"
-            except (ValueError, TypeError, OverflowError) as error:
+            except (OSError, ValueError, TypeError, OverflowError) as error:
                 entry.reason = f"invalid animation {animation_name!r}: {error}"
                 entry.error = True
     # Reject every colliding candidate; traversal order must never choose a winner.
@@ -237,14 +296,18 @@ def plan_import(source, output, allow_new=True, backup_root=BACKUPS, include=Non
     return entries, ignored
 
 
-def runtime_payloads(entry, output):
+def runtime_payloads(entry, output, source=None):
     folder = output / entry.emote_id
     target = folder / (entry.emote_id + ".animation.json")
+    if source is not None:
+        ensure_confined(entry.source, source)
     original = validator.read_json(entry.source)
     payload = (entry.source.read_bytes() if original == entry.document else
                (json.dumps(entry.document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8"))
     staged = {target: payload}
-    for asset in [*assets(entry.source.parent), *validator.companions(entry.source)]:
+    for asset in [*assets(entry.source.parent, source), *intake_companions(entry.source, source)]:
+        if source is not None:
+            ensure_confined(asset, source)
         staged[folder / asset.name] = asset.read_bytes()
     side = folder / (entry.emote_id + ".quarkos.json")
     # Keep existing sidecar formatting as well as its presentation settings.
@@ -253,7 +316,7 @@ def runtime_payloads(entry, output):
     return staged
 
 
-def write_entry(entry, output, backup):
+def write_entry(entry, output, backup, source=None):
     folder = output / entry.emote_id
     target = folder / (entry.emote_id + ".animation.json")
     prior = entry.target
@@ -270,7 +333,7 @@ def write_entry(entry, output, backup):
                 shutil.copy2(original, dest)
     folder.mkdir(parents=True, exist_ok=True)
     # Single-animation exports are copied byte-for-byte, including formatting.
-    staged = runtime_payloads(entry, output)
+    staged = runtime_payloads(entry, output, source)
     for dest, content in staged.items():
         temporary = None
         try:
@@ -309,15 +372,33 @@ def md5_report(entries, source, output, applied):
     """Check delivered bytes against the ledger and, on apply, installed bytes."""
     ledger_file = source / "md5_delivered.txt"
     ledger = {}
-    if ledger_file.is_file():
-        for line in ledger_file.read_text().splitlines():
-            digest, name = line.split(maxsplit=1)
-            ledger[name.strip().removeprefix("*")] = digest
+    has_ledger = False
+    if ledger_file.exists() or ledger_file.is_symlink():
+        try:
+            ensure_confined(ledger_file, source)
+        except ValueError as error:
+            print(f"MD5 FAIL {ledger_file.name}: {error}")
+            return False
+        if ledger_file.is_file():
+            has_ledger = True
+            for line in ledger_file.read_text().splitlines():
+                digest, name = line.split(maxsplit=1)
+                ledger[name.strip().removeprefix("*")] = digest
     matches = total = 0
     for entry in entries:
         if entry.document is None:
             continue
-        for original in [entry.source, *assets(entry.source.parent), *validator.companions(entry.source)]:
+        try:
+            originals = [entry.source, *assets(entry.source.parent, source), *intake_companions(entry.source, source)]
+        except ValueError as error:
+            print(f"MD5 FAIL {entry.source}: {error}")
+            return False
+        for original in originals:
+            try:
+                ensure_confined(original, source)
+            except ValueError as error:
+                print(f"MD5 FAIL {original}: {error}")
+                return False
             if original == entry.source and validator.read_json(original) != entry.document:
                 print(f"MD5 SPLIT {original.relative_to(source)} (multi-animation export; separate output)")
                 continue
@@ -325,12 +406,12 @@ def md5_report(entries, source, output, applied):
             relative = original.relative_to(source).as_posix()
             digest = hashlib.md5(original.read_bytes()).hexdigest()
             target = output / entry.emote_id / (entry.emote_id + ".animation.json" if original == entry.source else original.name)
-            ledger_ok = not ledger_file.is_file() or ledger.get(relative) == digest
+            ledger_ok = not has_ledger or ledger.get(relative) == digest
             bytes_ok = not applied or target.is_file() and target.read_bytes() == original.read_bytes()
             ok = ledger_ok and bytes_ok
             matches += ok
             print(f"MD5 {'MATCH' if ok else 'FAIL'} {digest} {relative}"
-                  + (" (ledger unavailable)" if not ledger_file.is_file() else "")
+                  + (" (ledger unavailable)" if not has_ledger else "")
                   + (" (source preview)" if not applied else ""))
     print(f"MD5: {matches}/{total} runtime payloads match" + (" delivery and installed bytes" if applied else " delivery (preview)"))
     return matches == total
@@ -363,7 +444,7 @@ def main(argv=None):
         for entry in entries:
             if entry.document is not None:
                 try:
-                    write_entry(entry, args.output_dir, backup)
+                    write_entry(entry, args.output_dir, backup, args.source)
                 except (OSError, ValueError) as error:
                     entry.status, entry.reason, entry.error = "skipped", f"write failed: {error}", True
     print("APPLY" if args.apply else "DRY RUN — no files written")

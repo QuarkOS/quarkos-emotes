@@ -373,6 +373,143 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("No animation exports found", report)
 
+    def _valid_png(self, width=16, height=16, payload=b"CANARY"):
+        import struct
+        return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + payload
+
+    def _valid_geo(self, width=16, height=16):
+        return {
+            "format_version": "1.12.0",
+            "minecraft:geometry": [{
+                "description": {"texture_width": width, "texture_height": height},
+                "bones": [{"name": "prop", "cubes": [{"origin": [0, 0, 0], "size": [1, 1, 1], "uv": [0, 0]}]}],
+            }],
+        }
+
+    def test_symlinked_png_with_matching_dimensions_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        canary = outside / "external_canary.png"
+        canary.write_bytes(self._valid_png(16, 16, b"EXTERNAL_SECRET"))
+        self.write(self.source / "demo/demo.animation.json", export("animation.emote.demo"))
+        self.write(self.source / "demo/prop.geo.json", self._valid_geo(16, 16))
+        (self.source / "demo/prop.png").symlink_to(canary)
+        code, report = self.run_cli("--apply")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("symlink", report)
+        self.assertFalse((self.output / "demo/prop.png").exists())
+        self.assertFalse((self.output / "demo").exists())
+
+    def test_symlinked_animation_and_geo_json_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        ext_anim = self.write(outside / "demo.animation.json", export("animation.emote.demo"))
+        (self.source / "demo").mkdir()
+        (self.source / "demo/demo.animation.json").symlink_to(ext_anim)
+        code, report = self.run_cli("--apply")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("symlink", report)
+        self.assertFalse((self.output / "demo").exists())
+
+        (self.source / "demo/demo.animation.json").unlink()
+        self.write(self.source / "demo/demo.animation.json", export("animation.emote.demo"))
+        ext_geo = self.write(outside / "prop.geo.json", self._valid_geo(16, 16))
+        (self.source / "demo/prop.png").write_bytes(self._valid_png(16, 16))
+        (self.source / "demo/prop.geo.json").symlink_to(ext_geo)
+        code, report = self.run_cli("--apply")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("symlink", report)
+        self.assertFalse((self.output / "demo").exists())
+
+    def test_symlinked_sidecar_and_companion_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        ext_sidecar = self.write(outside / "demo.quarkos.json", {
+            "id": "quarkos_emotes:demo",
+            "name": "External Demo",
+            "icon": "minecraft:diamond",
+            "category": "fun",
+            "cancel_on_move": True,
+        })
+        self.write(self.source / "demo/demo.animation.json", export("animation.emote.demo"))
+        (self.source / "demo/demo.quarkos.json").symlink_to(ext_sidecar)
+        code, report = self.run_cli("--apply")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("symlink", report)
+        self.assertFalse((self.output / "demo").exists())
+
+        (self.source / "demo/demo.quarkos.json").unlink()
+        ext_enter = self.write(outside / "demo_enter.animation.json", export("animation.emote.demo_enter", False))
+        (self.source / "demo/demo_enter.animation.json").symlink_to(ext_enter)
+        code, report = self.run_cli("--apply")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("symlink", report)
+        self.assertFalse((self.output / "demo").exists())
+
+    def test_broken_symlink_in_assets_fails_cleanly_as_entry_error(self):
+        self.write(self.source / "demo/demo.animation.json", export("animation.emote.demo"))
+        self.write(self.source / "demo/prop.geo.json", self._valid_geo(16, 16))
+        (self.source / "demo/prop.png").symlink_to(self.root / "does_not_exist.png")
+        code, report = self.run_cli("--apply")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("symlink", report)
+        self.assertFalse((self.output / "demo").exists())
+
+    def test_symlinked_md5_ledger_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        ext_ledger = outside / "md5_delivered.txt"
+        source = self.write(self.source / "wave/wave.animation.json", export())
+        import hashlib
+        digest = hashlib.md5(source.read_bytes()).hexdigest()
+        ext_ledger.write_text(f"{digest}  wave/wave.animation.json\n", encoding="utf-8")
+        (self.source / "md5_delivered.txt").symlink_to(ext_ledger)
+        code, report = self.run_cli("--dry-run")
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("MD5 FAIL", report)
+        self.assertIn("symlink", report)
+
+    def test_source_under_symlinked_parent_still_imports_regular_files(self):
+        real_parent = self.root / "real_parent"
+        real_source = real_parent / "source"
+        self.write(real_source / "demo/demo.animation.json", export("animation.emote.demo"))
+        self.write(real_source / "demo/prop.geo.json", self._valid_geo(16, 16))
+        (real_source / "demo/prop.png").write_bytes(self._valid_png(16, 16))
+        link_parent = self.root / "link_parent"
+        link_parent.symlink_to(real_parent)
+        linked_source = link_parent / "source"
+        stream = io.StringIO()
+        with redirect_stdout(stream), redirect_stderr(stream):
+            code = importer.main([str(linked_source), "--output-dir", str(self.output),
+                                  "--backup-dir", str(self.backups), "--apply"])
+        self.assertEqual(code, 0, stream.getvalue())
+        self.assertTrue((self.output / "demo/prop.png").is_file())
+
+    def test_ensure_confined_and_staging_recheck(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        ext_file = outside / "secret.png"
+        ext_file.write_bytes(self._valid_png(16, 16))
+        (self.source / "linkdir").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            importer.ensure_confined(self.source / "linkdir" / "secret.png", self.source)
+        with self.assertRaises(ValueError):
+            importer.ensure_confined(self.source / ".." / "outside" / "secret.png", self.source)
+        # Re-checking confinement in runtime_payloads catches post-plan symlink swaps.
+        anim = self.write(self.source / "demo/demo.animation.json", export("animation.emote.demo"))
+        self.write(self.source / "demo/prop.geo.json", self._valid_geo(16, 16))
+        png = self.source / "demo/prop.png"
+        png.write_bytes(self._valid_png(16, 16))
+        entries, _ = importer.plan_import(self.source, self.output, True, self.backups)
+        self.assertEqual(len(entries), 1)
+        png.unlink()
+        png.symlink_to(ext_file)
+        with self.assertRaises(ValueError):
+            importer.runtime_payloads(entries[0], self.output, self.source)
+        self.assertFalse(importer.md5_report(entries, self.source, self.output, False))
+        # Ensure original anim still exists and was not corrupted.
+        self.assertTrue(anim.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
